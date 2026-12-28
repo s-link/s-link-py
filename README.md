@@ -2,7 +2,7 @@
 
 S-LiNK 2.0 のホスト側ライブラリ（Python）です。計測制御機器（デバイス）に USB-MIDI の SysEx でリクエストを送り、センサーの値を読み、出力を動かします。
 
-- もとにした文書: S-LiNK 2.0 規格書 版 0.5、機能表 版 0.5（`version_minor` 2、`function_table_revision` 1）
+- もとにした文書: S-LiNK 2.0 規格書 版 0.5、機能表 版 0.5（`version_minor` 2、`function_table_revision` 1）。これに、まだ公開されていない 2 点の明確化（`s-link-spec` のブランチ `clarify-malformed-requests`）を加えています
 - Python の標準ライブラリだけで動きます（確認したのは Python 3.14）。pip は使いません。
 - **実際の MIDI ライブラリには、つないでいません。** MIDI の入出力は、差しかえ口（下の「MIDI につなぐ」）だけを用意しています。
 - 規格書と機能表だけを見て作りました。ほかの S-LiNK の実装は見ていません。規格を読んで迷った箇所は [SPEC-QUESTIONS.md](SPEC-QUESTIONS.md) にまとめました。
@@ -25,13 +25,13 @@ python3 -m unittest
 - `tests/test_interop_js.py`: このライブラリの `Connection` を、s-link-js のシミュレーターにつないで動かします（一覧の取得、読み書き、維持送信、通知と欠落、`PENDING`、再起動からの復旧など 24 件）。
 - `tests/test_interop_differential.py`: 同じリクエストを、このライブラリの模擬デバイスと s-link-js のシミュレーターに送り、応答のバイト列を比べます（18 の場面、111 手順。うちリクエストは 95 件）。
 
-2026-12-29 の時点で、応答が食いちがうのは次の 3 種類です。一覧は `tests/test_interop_differential.py` の `KNOWN_DIFFERENCES` にあり、増えても減っても試験が落ちます。中身は `python3 -m tests.test_interop_differential` で見られます。
+2026-12-29 の時点で、応答が食いちがうのは次の 1 種類です。一覧は `tests/test_interop_differential.py` の `KNOWN_DIFFERENCES` にあり、増えても減っても試験が落ちます。中身は `python3 -m tests.test_interop_differential` で見られます。
 
 | 食いちがい | s-link-py の模擬デバイス | s-link-js のシミュレーター | |
 |---|---|---|---|
-| 定義より長いリクエスト（長さフィールドは合っている） | `ERROR(BAD_REQUEST)` | 末尾を読み飛ばして正常に応答 | SPEC-QUESTIONS.md の 1 |
-| 長さフィールドが実際と合わないときの `ERROR` の `function_id`・`port` | 届いた byte から読む | 「該当なし」（`0x3FFF`・`0x7F`） | SPEC-QUESTIONS.md の 2 |
 | `PENDING` の `wait` | 処理時間そのまま | 20 ms の余裕を足す | どちらも規格に合う |
+
+最初に比べたときは、ほかに 2 種類の食いちがいがありました（定義より長いリクエストの扱いと、長さフィールドが合わないときの `ERROR` の中身）。どちらも規格のあいまいさによるもので、2026-12-29 に決まり、模擬デバイスを直しました（SPEC-QUESTIONS.md の 1 と 2）。
 
 ## 入っているもの
 

@@ -170,7 +170,7 @@ class SessionVectors(unittest.TestCase):
     def setUp(self):
         self.session = VECTORS['session']
         self.exchanges = self.session['exchanges']
-        self.assertEqual(len(self.exchanges), 17)
+        self.assertEqual(len(self.exchanges), 19)
 
     def test_descriptors(self):
         """チャンネルディスクリプターのバイト列と欄が合う。"""
@@ -193,7 +193,23 @@ class SessionVectors(unittest.TestCase):
                 request, response = exchange['request'], exchange['response']
                 request_bytes = from_hex(request['bytes'])
                 command = Command[request['command']]
-                if exchange['step'] == 16:
+                if request.get('malformed'):
+                    # payload_length が実際と合わない。枠の検査で不正になる
+                    received = framing.SysExReassembler().feed(request_bytes)
+                    self.assertEqual([r.ok for r in received], [False])
+                elif 'extra_bytes' in request['fields']:
+                    # 定義より長い READ。後ろの byte を読み飛ばして解釈する
+                    fields = request['fields']
+                    parsed = m.parse_request(request_bytes)
+                    self.assertEqual(
+                        (parsed.transaction_id, parsed.function_id, parsed.port),
+                        (fields['transaction_id'], fields['function_id'], fields['port']))
+                    built = m.build_request(
+                        command, fields['transaction_id'],
+                        codec.encode_int('U14', fields['function_id'])
+                        + bytes([fields['port']]) + bytes(fields['extra_bytes']))
+                    self.assertEqual(to_hex(built), request['bytes'])
+                elif exchange['step'] == 16:
                     # port の欄を欠いた、わざと不正な READ。解釈は失敗する
                     with self.assertRaises(m.ProtocolError):
                         m.parse_request(request_bytes)
@@ -236,7 +252,9 @@ class SessionVectors(unittest.TestCase):
         """Connection から同じ操作をすると、送受信の全バイト列が一致する。"""
         rig = Rig(device=make_vector_device(ManualClock(), VECTORS), connect=False)
         connection = rig.connection
-        for exchange in self.exchanges:
+        # 長さが不正なメッセージ（step 19）は、Connection からは送れないので除く
+        exchanges = [e for e in self.exchanges if not e['request'].get('malformed')]
+        for exchange in exchanges:
             request = exchange['request']
             fields = request['fields']
             command = Command[request['command']]
@@ -244,6 +262,10 @@ class SessionVectors(unittest.TestCase):
             if exchange['step'] == 16:
                 handle = connection.send_request(
                     command, codec.encode_int('U14', fid))
+            elif 'extra_bytes' in fields:
+                handle = connection.send_request(
+                    command, codec.encode_int('U14', fid) + bytes([port])
+                    + bytes(fields['extra_bytes']))
             elif command == Command.CAPABILITY:
                 handle = connection.request_capability(fields['index'])
             elif command == Command.READ:
@@ -265,9 +287,9 @@ class SessionVectors(unittest.TestCase):
                 self.assertEqual(handle.error.name,
                                  exchange['response']['fields']['error'])
         self.assertEqual([to_hex(d) for d in rig.output.sent],
-                         [e['request']['bytes'] for e in self.exchanges])
+                         [e['request']['bytes'] for e in exchanges])
         self.assertEqual([to_hex(d) for d in rig.device.sent],
-                         [e['response']['bytes'] for e in self.exchanges])
+                         [e['response']['bytes'] for e in exchanges])
         self.assertEqual(connection.stats['discarded'], 0)
 
     def test_high_level_values_match_the_notes(self):

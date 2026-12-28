@@ -449,6 +449,7 @@ def parse_request(frame):
     """ホスト → デバイスのメッセージを Message にする。
 
     frame は Frame か、F0 〜 F7 のバイト列。WRITE の値は fields['value']（bytes）。
+    WRITE 以外で、定義されたフィールドの後ろに続く byte は読み飛ばす（5.14.2）。
     """
     if not isinstance(frame, Frame):
         frame = decode_frame(frame)
@@ -456,7 +457,7 @@ def parse_request(frame):
     if layout is None:
         raise ProtocolError('リクエストではないコマンド: %s' % command_name(frame.command))
     is_write = frame.command == Command.WRITE
-    values, rest = _fields(frame.payload, layout, exact=not is_write)
+    values, rest = _fields(frame.payload, layout, exact=False)
     if is_write:
         values['value'] = bytes(rest)
     return Message(Command(frame.command), **values)

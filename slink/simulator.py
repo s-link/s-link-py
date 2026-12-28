@@ -241,8 +241,8 @@ class SimulatedDevice:
                 return
             if received.actual_length < 2:
                 return
-            function_id, port = self._error_fields(command, payload)
-            self._error(decode_int('U14', payload), command, function_id, port,
+            # 長さが不正なメッセージでは、transaction_id より後ろの byte を解釈しない
+            self._error(decode_int('U14', payload), command, NO_FUNCTION, NO_PORT,
                         ErrorCode.BAD_REQUEST)
             return
 
@@ -260,10 +260,10 @@ class SimulatedDevice:
         command = Command(command)
         function_id, port = self._error_fields(command, payload)
 
-        # 3: 形式が不正
+        # 3: 形式が不正（必須フィールドが足りない）。定義より長いリクエストは、
+        # 後ろの byte を読み飛ばして処理する。WRITE の値の長さは、あとで判定する
         required = m.REQUEST_PAYLOAD_LENGTH[command]
-        if len(payload) < required or (command != Command.WRITE
-                                       and len(payload) != required):
+        if len(payload) < required:
             self._error(tid, command, function_id, port, ErrorCode.BAD_REQUEST)
             return
 

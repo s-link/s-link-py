@@ -266,19 +266,6 @@ _PENDING_WAIT = ('PENDING の wait の値。py は処理にかかる時間その
                  'js は 20 ms の余裕を足す（320 ms）。規格は wait を「見込み」としていて、'
                  'どちらも規格に合う。食いちがいではなく、実装の自由。')
 KNOWN_DIFFERENCES = {
-    'long requests': ([
-        'READ 1 byte 長い', 'HELLO 1 byte 長い', 'KEEPALIVE 1 byte 長い',
-        'CAPABILITY 1 byte 長い', 'PORT_RELEASE 1 byte 長い',
-        'CHANNEL_STATUS 1 byte 長い', 'INPUT_SUBSCRIBE 1 byte 長い',
-    ], '定義より長いリクエスト（payload_length は実際と合っている）。py は '
-       'ERROR(BAD_REQUEST) を返し、js は末尾を読み飛ばして正常に応答する。'
-       'SPEC-QUESTIONS.md の 1。'),
-    'length field mismatch': ([
-        'READ 宣言 5・実際 6', 'READ 宣言 5・実際 4', 'READ 宣言 6・実際 5',
-        'READ 宣言 67（上限を超える）',
-    ], 'payload_length が実際と合わないリクエストへの ERROR(BAD_REQUEST)。'
-       'py は届いた byte から function_id と port を読んで入れ、js は「該当なし」'
-       '（0x3FFF、0x7F）を入れる。SPEC-QUESTIONS.md の 2。'),
     'pending': (['READ（300 ms かかる）'], _PENDING_WAIT),
     'pending cancelled by write': (['READ（300 ms かかる）'], _PENDING_WAIT),
 }

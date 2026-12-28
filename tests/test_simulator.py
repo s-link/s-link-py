@@ -98,7 +98,8 @@ class MalformedMessages(SimulatorTestCase):
         bench = Bench()
         answers = bench.send(from_hex('F0 00 40 08 02 10 05 07 00 04 06 F7'))
         self.assertEqual(len(answers), 1)
-        self.assertError(answers[0], ErrorCode.BAD_REQUEST, TEMP, 0x7F)
+        # 長さが不正なメッセージでは、function_id と port は「該当なし」（5.14.1）
+        self.assertError(answers[0], ErrorCode.BAD_REQUEST, 0x3FFF, 0x7F)
         self.assertEqual(answers[0].transaction_id, 7)
         self.assertEqual(answers[0].request_command, Command.READ)
 
@@ -126,12 +127,19 @@ class MalformedMessages(SimulatorTestCase):
             self.assertEqual(len(answers), 1)
             self.assertError(answers[0], ErrorCode.BAD_REQUEST, 0x3FFF, 0x7F)
 
-    def test_request_longer_than_defined_is_bad_request(self):
-        # SPEC-QUESTIONS の 1
+    def test_request_longer_than_defined_is_handled(self):
+        # 定義されたフィールドの後ろの byte は読み飛ばす（5.14.2）
         bench = Bench()
-        self.assertError(bench.ask(Command.HELLO, b'\x00'), ErrorCode.BAD_REQUEST)
-        self.assertError(bench.ask(Command.READ, from_hex('04 06 00 00')),
-                         ErrorCode.BAD_REQUEST, TEMP, 0)
+        self.assertEqual(bench.ask(Command.HELLO, b'\x00').command, Command.HELLO)
+        bench.ask(Command.CAPABILITY, b'\x00\x00')
+        answer = bench.ask(Command.READ, from_hex('04 06 00 00'))
+        self.assertEqual(answer.command, Command.READ)
+
+    def test_write_with_a_longer_value_is_still_bad_request(self):
+        bench = Bench()
+        bench.ask(Command.CAPABILITY, b'\x00')
+        answer = bench.ask(Command.WRITE, from_hex('04 20 03 00 00 00 00 00'))
+        self.assertError(answer, ErrorCode.BAD_REQUEST, 0x1004, 3)
 
     def test_no_answer_when_the_conditions_are_not_met(self):
         bench = Bench()

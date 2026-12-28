@@ -91,7 +91,16 @@ class Requests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             m.parse_request(m.encode_frame(Command.READ, from_hex('01 00 04 06')))
         with self.assertRaises(ProtocolError):
-            m.parse_request(m.encode_frame(Command.HELLO, from_hex('01 00 00')))
+            m.parse_request(m.build_ack(1, 0x20, 0x1004, 3))
+
+    def test_bytes_after_the_defined_fields_are_skipped(self):
+        # 定義より長いリクエストは、後ろの byte を読み飛ばす（5.14.2）
+        message = m.parse_request(m.encode_frame(Command.HELLO, from_hex('01 00 00')))
+        self.assertEqual(message, m.Message(Command.HELLO, transaction_id=1))
+        message = m.parse_request(m.encode_frame(Command.READ, from_hex('01 00 04 06 00 55')))
+        self.assertEqual((message.function_id, message.port), (0x0304, 0))
+
+    def test_not_a_request(self):
         with self.assertRaises(ProtocolError):
             m.parse_request(m.build_ack(1, 0x20, 0x1004, 3))
 
