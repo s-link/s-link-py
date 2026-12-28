@@ -190,3 +190,7 @@ device.output_value(3)                      # 最後に受理した WRITE の (f
 ```
 
 `SimChannel(..., delay=0.5)` のように `delay` を 0.1 秒より大きくすると、そのチャンネルへのリクエストに `PENDING` を返します。
+
+## ライセンス
+
+Apache License 2.0 です。全文は `LICENSE` にあります。
