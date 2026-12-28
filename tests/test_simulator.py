@@ -110,6 +110,29 @@ class MalformedMessages(SimulatorTestCase):
         self.assertError(answers[0], ErrorCode.BAD_REQUEST)
         self.assertEqual(answers[0].transaction_id, 9)
 
+    def test_transaction_id_is_read_even_beyond_the_declared_length(self):
+        # payload_length は 0 だが、実際には 2 byte 届いた（SPEC-QUESTIONS の 3）
+        bench = Bench()
+        answers = bench.send(from_hex('F0 00 40 08 02 00 00 21 00 F7'))
+        self.assertEqual(len(answers), 1)
+        self.assertError(answers[0], ErrorCode.BAD_REQUEST, 0x3FFF, 0x7F)
+        self.assertEqual(answers[0].transaction_id, 0x21)
+
+    def test_unknown_command_with_a_bad_length_is_bad_request(self):
+        # SPEC-QUESTIONS の 4
+        bench = Bench(unimplemented=['MODEL_ID'])
+        for command in ('30', '01'):
+            answers = bench.send(from_hex('F0 00 40 08 02 %s 03 22 00 F7' % command))
+            self.assertEqual(len(answers), 1)
+            self.assertError(answers[0], ErrorCode.BAD_REQUEST, 0x3FFF, 0x7F)
+
+    def test_request_longer_than_defined_is_bad_request(self):
+        # SPEC-QUESTIONS の 1
+        bench = Bench()
+        self.assertError(bench.ask(Command.HELLO, b'\x00'), ErrorCode.BAD_REQUEST)
+        self.assertError(bench.ask(Command.READ, from_hex('04 06 00 00')),
+                         ErrorCode.BAD_REQUEST, TEMP, 0)
+
     def test_no_answer_when_the_conditions_are_not_met(self):
         bench = Bench()
         silent = [
@@ -221,6 +244,9 @@ class ErrorOrder(SimulatorTestCase):
         self.assertError(bench.write(SERVO, 2, 1801), ErrorCode.BAD_REQUEST)
         self.assertEqual(bench.device.port_state(2), 'released')
         self.assertError(bench.write(RGB, 4, (3, 1, 2, 3)), ErrorCode.BAD_REQUEST)
+        relay = Bench([SimChannel('RELAY', 0)])
+        self.assertError(relay.write(RELAY, 0, 2), ErrorCode.BAD_REQUEST)
+        self.assertEqual(relay.write(RELAY, 0, 1).command, Command.ACK)
         self.assertEqual(bench.write(RGB, 4, (2, 127, 0, 64)).command, Command.ACK)
 
     def test_role_conflict_then_disabled_then_busy_then_sensor(self):

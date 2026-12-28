@@ -574,6 +574,26 @@ class ReadWrite(unittest.TestCase):
         self.assertEqual(rig.device.port_state(4), 'released')
         self.assertEqual(connection.output_ports, frozenset())
 
+    def test_output_is_tracked_from_pending_but_not_from_a_timeout(self):
+        # SPEC-QUESTIONS の 27
+        bare = Bare(response_timeout=0.5)
+        connection = bare.connection
+        first = connection.request_write(MOTOR, 3, encode_int('S28', 100))
+        bare.clock.advance(0.6)                      # 応答なし
+        self.assertIsInstance(first.error, RequestTimeout)
+        self.assertEqual(connection.output_ports, frozenset())
+        second = connection.request_write(MOTOR, 3, encode_int('S28', 100))
+        tid = second.transaction_id
+        connection.feed(m.build_error(tid + 1, Command.WRITE, MOTOR, 3, 1))
+        self.assertEqual(connection.output_ports, frozenset())
+        connection.feed(m.build_pending(tid, Command.WRITE, MOTOR, 3, 200))
+        self.assertEqual(connection.output_ports, frozenset([3]))
+        connection.feed(m.build_error(tid, Command.WRITE, MOTOR, 3, ErrorCode.BUSY))
+        self.assertEqual(connection.output_ports, frozenset([3]))   # 切り替わったまま
+        third = connection.request_write(SERVO, 2, encode_int('U14', 100))
+        connection.feed(m.build_error(third.transaction_id, Command.WRITE, SERVO, 2, 1))
+        self.assertEqual(connection.output_ports, frozenset([3]))   # PENDING なしの ERROR
+
     def test_release_and_release_outputs(self):
         rig = Rig(standard_channels())
         connection = rig.connection
