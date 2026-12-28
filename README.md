@@ -2,7 +2,7 @@
 
 S-LiNK 2.0 のホスト側ライブラリ（Python）です。計測制御機器（デバイス）に USB-MIDI の SysEx でリクエストを送り、センサーの値を読み、出力を動かします。
 
-- もとにした文書: S-LiNK 2.0 規格書 版 0.5、機能表 版 0.5（`version_minor` 2、`function_table_revision` 1）。これに、まだ公開されていない 2 点の明確化（`s-link-spec` のブランチ `clarify-malformed-requests`）を加えています
+- もとにした文書: S-LiNK 2.0 規格書 版 0.6、機能表 版 0.6（`version_minor` 2、`function_table_revision` 1）
 - Python の標準ライブラリだけで動きます（確認したのは Python 3.14）。pip は使いません。
 - **実際の MIDI ライブラリには、つないでいません。** MIDI の入出力は、差しかえ口（下の「MIDI につなぐ」）だけを用意しています。
 - 規格書と機能表だけを見て作りました。ほかの S-LiNK の実装は見ていません。規格を読んで迷った箇所は [SPEC-QUESTIONS.md](SPEC-QUESTIONS.md) にまとめました。
