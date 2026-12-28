@@ -23,7 +23,7 @@ python3 -m unittest
 隣に `../s-link-js` があり、Node.js が使えるときは、`python3 -m unittest` が次の 2 つも走らせます（無ければ飛ばします。場所は環境変数 `SLINK_JS_DIR` で変えられます）。ライブラリの本体（`slink/`）は、ほかの実装を見ずに作ったままで、この試験のために変えていません。
 
 - `tests/test_interop_js.py`: このライブラリの `Connection` を、s-link-js のシミュレーターにつないで動かします（一覧の取得、読み書き、維持送信、通知と欠落、`PENDING`、再起動からの復旧など 24 件）。
-- `tests/test_interop_differential.py`: 同じリクエストを、このライブラリの模擬デバイスと s-link-js のシミュレーターに送り、応答のバイト列を比べます（19 の手順、約 120 件のリクエスト）。
+- `tests/test_interop_differential.py`: 同じリクエストを、このライブラリの模擬デバイスと s-link-js のシミュレーターに送り、応答のバイト列を比べます（18 の場面、111 手順。うちリクエストは 95 件）。
 
 2026-12-29 の時点で、応答が食いちがうのは次の 3 種類です。一覧は `tests/test_interop_differential.py` の `KNOWN_DIFFERENCES` にあり、増えても減っても試験が落ちます。中身は `python3 -m tests.test_interop_differential` で見られます。
 
