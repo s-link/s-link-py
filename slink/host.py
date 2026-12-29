@@ -1058,7 +1058,8 @@ unresponsive  応答がなかった出力ポートの番号のリスト
 
 
 def discover(outputs, inputs, clock=None, *, attempts=HELLO_ATTEMPTS,
-             hello_timeout=HELLO_TIMEOUT, tid_allocator=None, **connection_options):
+             hello_timeout=HELLO_TIMEOUT, tid_allocator=None, existing=(),
+             tick_interval=0.1, **connection_options):
     """HELLO を送って、MIDI 出力ポートと入力ポートを対応付ける（5.4、箇条 9 の 5・20）。
 
     すべての出力ポートから、探索全体で異なる transaction_id を付けて HELLO を送り、
@@ -1072,9 +1073,40 @@ def discover(outputs, inputs, clock=None, *, attempts=HELLO_ATTEMPTS,
     使わない。そのために、番号の採番は discover() の呼び出しをまたいで共有する。
     tid_allocator に TransactionIdAllocator を渡すと、共有のものの代わりにそれを使う
     （同じものを渡した探索どうしで、番号が重ならない）。
+
+    すでに接続があるとき（機器の追加など）は、existing にその Connection のリストを
+    渡す（5.4.1「ほかの接続は継続する」）。existing の接続が使っている出力ポートと
+    入力ポートは、outputs / inputs に入っていても探索の対象にしない（HELLO を送らず、
+    入力ポートの受け口にも触らない）。待っている間は、tick_interval 秒ごとに existing の
+    接続の tick() を呼ぶので、維持送信と期限の判定が止まらない。結果に入るのは新しい
+    接続だけで、ポートの番号は、渡された outputs / inputs での番号のまま。
+    existing を渡さずに、使用中の入力ポートを inputs に入れてはいけない（探索が
+    受け口を取り、終わりに外すので、その接続は何も受け取れなくなる）。
     """
     clock = clock if clock is not None else SystemClock()
     allocator = tid_allocator if tid_allocator is not None else _DISCOVERY_TIDS
+    existing = list(existing)
+    busy_outputs = [c.output for c in existing]
+    busy_inputs = [c.input for c in existing if c.input is not None]
+    # 探索の対象にする番号（同じものかどうかは is で比べる）
+    output_indexes = [i for i, port in enumerate(outputs)
+                      if not any(port is busy for busy in busy_outputs)]
+    input_indexes = [i for i, port in enumerate(inputs)
+                     if not any(port is busy for busy in busy_inputs)]
+
+    def wait(seconds):
+        if not existing:
+            clock.sleep(seconds)
+            return
+        deadline = clock.now() + seconds
+        while True:
+            for connection in existing:
+                connection.tick()
+            remaining = deadline - clock.now()
+            if remaining <= 0:
+                break
+            clock.sleep(min(tick_interval, remaining))
+
     tid_to_output = {}
     hits = [dict() for _ in outputs]      # 出力ポートごとの {入力ポートの番号: HelloInfo}
     lock = threading.Lock()
@@ -1099,12 +1131,12 @@ def discover(outputs, inputs, clock=None, *, attempts=HELLO_ATTEMPTS,
         return callback
 
     try:
-        for index, port in enumerate(inputs):
-            port.set_callback(make_callback(index))
+        for index in input_indexes:
+            inputs[index].set_callback(make_callback(index))
 
         for _ in range(attempts):
             with lock:
-                targets = [i for i in range(len(outputs)) if not hits[i]]
+                targets = [i for i in output_indexes if not hits[i]]
                 sends = []
                 for output_index in targets:
                     tid = allocator.allocate(clock.now())
@@ -1114,10 +1146,10 @@ def discover(outputs, inputs, clock=None, *, attempts=HELLO_ATTEMPTS,
                 break
             for output_index, tid in sends:
                 outputs[output_index].send(m.build_hello(tid))
-            clock.sleep(hello_timeout)
+            wait(hello_timeout)
     finally:
-        for port in inputs:
-            port.set_callback(None)
+        for index in input_indexes:
+            inputs[index].set_callback(None)
         # 探索で使った番号は、探索の終わりから 1 秒が過ぎるまで再利用しない。
         # 送信が例外で止まったときも同じ（次の探索が、同じ番号を使わないように）
         reuse_at = clock.now() + TRANSACTION_REUSE_DELAY
@@ -1132,7 +1164,8 @@ def discover(outputs, inputs, clock=None, *, attempts=HELLO_ATTEMPTS,
             claims.setdefault(input_index, set()).add(output_index)
 
     connections, ambiguous, unresponsive = [], [], []
-    for output_index, found in enumerate(hits):
+    for output_index in output_indexes:
+        found = hits[output_index]
         if not found:
             unresponsive.append(output_index)
         elif len(found) == 1 and len(claims[next(iter(found))]) == 1:
