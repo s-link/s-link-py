@@ -77,38 +77,61 @@ class TransactionIdAllocator:
     """transaction_id（U14）の採番（箇条 9 の 8・9・32）。
 
     前回使った値の次から探し、応答待ちの番号と再利用待ちの番号を飛ばす。
+    探索（discover()）では、1 つの採番を複数の探索で共有するので、内部でロックする。
     """
 
     def __init__(self, first=1):
+        self._lock = threading.Lock()
         self._next = first & MAX_TRANSACTION_ID
         self._busy = set()
         self._quarantine = {}   # 番号 → 再利用してよくなる時刻
 
     def allocate(self, now):
-        for tid in [t for t, until in self._quarantine.items() if until <= now]:
-            del self._quarantine[tid]
-        for _ in range(MAX_TRANSACTION_ID + 1):
-            tid = self._next
-            self._next = (tid + 1) & MAX_TRANSACTION_ID
-            if tid not in self._busy and tid not in self._quarantine:
-                self._busy.add(tid)
-                return tid
-        raise NoTransactionIdError('transaction_id がすべて応答待ちか再利用待ち')
+        with self._lock:
+            for tid in [t for t, until in self._quarantine.items() if until <= now]:
+                del self._quarantine[tid]
+            for _ in range(MAX_TRANSACTION_ID + 1):
+                tid = self._next
+                self._next = (tid + 1) & MAX_TRANSACTION_ID
+                if tid not in self._busy and tid not in self._quarantine:
+                    self._busy.add(tid)
+                    return tid
+            raise NoTransactionIdError('transaction_id がすべて応答待ちか再利用待ち')
 
     def release(self, tid):
         """応答を受け取った番号を、すぐ使える状態に戻す。"""
-        self._busy.discard(tid)
+        with self._lock:
+            self._busy.discard(tid)
 
     def quarantine(self, tid, until):
         """期限切れの番号を、until（時刻）まで再利用待ちにする。"""
-        self._busy.discard(tid)
-        self._quarantine[tid] = until
+        with self._lock:
+            self._busy.discard(tid)
+            self._quarantine[tid] = until
 
     def copy(self):
-        other = TransactionIdAllocator(self._next)
-        other._busy = set(self._busy)
-        other._quarantine = dict(self._quarantine)
+        with self._lock:
+            other = TransactionIdAllocator(self._next)
+            other._busy = set(self._busy)
+            other._quarantine = dict(self._quarantine)
         return other
+
+    def _successor(self, tids, until):
+        """次の番号だけを引きつぎ、tids を until まで再利用待ちにした新しい採番を返す。
+
+        探索で確定した接続に渡す。ほかの探索が使っている番号は、引きつがない
+        （接続ごとの管理になるので、飛ばす必要がない。5.4）。
+        """
+        with self._lock:
+            other = TransactionIdAllocator(self._next)
+        for tid in tids:
+            other.quarantine(tid, until)
+        return other
+
+
+# discover() が既定で使う採番。探索をまたいで、探索中の番号と再利用待ちの番号を
+# 覚えておく（5.4 の手順 1）
+_DISCOVERY_TIDS = TransactionIdAllocator()
 
 
 # ---------------------------------------------------------------- データ
@@ -326,7 +349,8 @@ class Connection:
         self._reassembler = SysExReassembler()
         self._tids = tid_allocator if tid_allocator is not None else TransactionIdAllocator()
         self._pending = {}            # transaction_id → Request
-        self._last_send = None
+        self._last_send = None        # 最後にリクエストを送れた時刻
+        self._send_count = 0          # 送れたリクエストの数
         self._outputs = set()         # 出力状態にした（と考えられる）port
         self._subscriptions = {}      # (function_id, port) → Subscription
         self._to_restore = []         # 再起動で消えた通知登録
@@ -398,13 +422,20 @@ class Connection:
                               now, now + self.response_timeout)
             request.internal = internal
             self._pending[tid] = request
+            # 「前回の送信時刻」（箇条 8）は、送れたときだけ進める。先に進めておくのは、
+            # 送信の中で応答が届き、そこから次のリクエストを送る場合があるため
+            previous, sends = self._last_send, self._send_count
             self._last_send = now
             try:
                 self.output.send(data)
             except Exception:
                 self._pending.pop(tid, None)
                 self._tids.release(tid)
+                if self._send_count == sends:
+                    # 送れなかった。維持送信の間隔は、最後に送れた時刻から数える
+                    self._last_send = previous
                 raise
+            self._send_count += 1
             return request
 
     def request_hello(self):
@@ -1027,7 +1058,7 @@ unresponsive  応答がなかった出力ポートの番号のリスト
 
 
 def discover(outputs, inputs, clock=None, *, attempts=HELLO_ATTEMPTS,
-             hello_timeout=HELLO_TIMEOUT, **connection_options):
+             hello_timeout=HELLO_TIMEOUT, tid_allocator=None, **connection_options):
     """HELLO を送って、MIDI 出力ポートと入力ポートを対応付ける（5.4、箇条 9 の 5・20）。
 
     すべての出力ポートから、探索全体で異なる transaction_id を付けて HELLO を送り、
@@ -1036,9 +1067,14 @@ def discover(outputs, inputs, clock=None, *, attempts=HELLO_ATTEMPTS,
     受け取った入力ポートと対応付ける。同じ HELLO への応答が複数の入力ポートに
     届いた場合や、1 つの入力ポートに複数の出力ポートへの応答が届いた場合は、
     接続を確定しない。
+
+    探索中の番号と、再利用待ち（探索の終わりから 1 秒）の番号は、別の探索にも
+    使わない。そのために、番号の採番は discover() の呼び出しをまたいで共有する。
+    tid_allocator に TransactionIdAllocator を渡すと、共有のものの代わりにそれを使う
+    （同じものを渡した探索どうしで、番号が重ならない）。
     """
     clock = clock if clock is not None else SystemClock()
-    allocator = TransactionIdAllocator()
+    allocator = tid_allocator if tid_allocator is not None else _DISCOVERY_TIDS
     tid_to_output = {}
     hits = [dict() for _ in outputs]      # 出力ポートごとの {入力ポートの番号: HelloInfo}
     lock = threading.Lock()
@@ -1062,30 +1098,33 @@ def discover(outputs, inputs, clock=None, *, attempts=HELLO_ATTEMPTS,
                             message.version_minor, message.function_table_revision)
         return callback
 
-    for index, port in enumerate(inputs):
-        port.set_callback(make_callback(index))
+    try:
+        for index, port in enumerate(inputs):
+            port.set_callback(make_callback(index))
 
-    for _ in range(attempts):
+        for _ in range(attempts):
+            with lock:
+                targets = [i for i in range(len(outputs)) if not hits[i]]
+                sends = []
+                for output_index in targets:
+                    tid = allocator.allocate(clock.now())
+                    tid_to_output[tid] = output_index
+                    sends.append((output_index, tid))
+            if not sends:
+                break
+            for output_index, tid in sends:
+                outputs[output_index].send(m.build_hello(tid))
+            clock.sleep(hello_timeout)
+    finally:
+        for port in inputs:
+            port.set_callback(None)
+        # 探索で使った番号は、探索の終わりから 1 秒が過ぎるまで再利用しない。
+        # 送信が例外で止まったときも同じ（次の探索が、同じ番号を使わないように）
+        reuse_at = clock.now() + TRANSACTION_REUSE_DELAY
         with lock:
-            targets = [i for i in range(len(outputs)) if not hits[i]]
-            sends = []
-            for output_index in targets:
-                tid = allocator.allocate(clock.now())
-                tid_to_output[tid] = output_index
-                sends.append((output_index, tid))
-        if not sends:
-            break
-        for output_index, tid in sends:
-            outputs[output_index].send(m.build_hello(tid))
-        clock.sleep(hello_timeout)
-
-    for port in inputs:
-        port.set_callback(None)
-
-    # 探索で使った番号は、探索の終わりから 1 秒が過ぎるまで再利用しない
-    now = clock.now()
-    for tid in tid_to_output:
-        allocator.quarantine(tid, now + TRANSACTION_REUSE_DELAY)
+            used = list(tid_to_output)
+        for tid in used:
+            allocator.quarantine(tid, reuse_at)
 
     claims = {}
     for output_index, found in enumerate(hits):
@@ -1099,7 +1138,7 @@ def discover(outputs, inputs, clock=None, *, attempts=HELLO_ATTEMPTS,
         elif len(found) == 1 and len(claims[next(iter(found))]) == 1:
             input_index = next(iter(found))
             connection = Connection(outputs[output_index], inputs[input_index], clock,
-                                    tid_allocator=allocator.copy(),
+                                    tid_allocator=allocator._successor(used, reuse_at),
                                     **connection_options)
             connection.output_index = output_index
             connection.input_index = input_index

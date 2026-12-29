@@ -249,6 +249,58 @@ class Keepalive(unittest.TestCase):
         rig.output.send = send
         return rig
 
+    def test_failed_send_does_not_count_as_a_send(self):
+        # 箇条 8、箇条 9 の 30。送れなかったリクエストで「前回の送信時刻」を進めない
+        rig = Rig(standard_channels())
+        rig.connection.write('MOTOR', 3, 50)
+        times = []
+        failing = [False]
+        original = rig.output.send
+
+        def send(data):
+            if failing[0]:
+                raise OSError('送れない')
+            times.append(rig.clock.now())
+            original(data)
+
+        rig.output.send = send
+        start = rig.clock.now()
+        times.append(start)
+        for _ in range(2):
+            rig.clock.advance(0.45)
+            failing[0] = True
+            with self.assertRaises(OSError):
+                rig.connection.request_read(TEMP, 0)
+            failing[0] = False
+        rig.clock.advance(1.0)
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        self.assertLessEqual(max(gaps), 1.0)
+        self.assertEqual(rig.device.port_state(3), 'output')
+        # 送れなかったリクエストは、応答待ちに残らない
+        self.assertEqual([r for r in rig.connection.pending_requests
+                          if r.command == Command.READ], [])
+
+    def test_keepalive_is_retried_when_its_send_fails(self):
+        # 箇条 9 の 30。KEEPALIVE そのものが送れなかったときも、次の tick() で送りなおす
+        rig = Rig(standard_channels())
+        rig.connection.write('MOTOR', 3, 50)
+        start = rig.clock.now()
+        times = []
+        original = rig.output.send
+
+        def send(data):
+            if abs(rig.clock.now() - start - 0.5) < 1e-9:
+                raise OSError('送れない')
+            times.append(rig.clock.now())
+            original(data)
+
+        rig.output.send = send
+        rig.clock.advance(0.499)
+        with self.assertRaises(OSError):
+            rig.clock.advance(0.001)
+        rig.clock.advance(0.5)
+        self.assertAlmostEqual(times[0] - start, 0.501, places=6)
+
     def test_nothing_is_sent_when_nothing_is_maintained(self):
         rig = self.make_rig()
         rig.connection.read('TEMP', 0)
@@ -929,6 +981,76 @@ class Discovery(unittest.TestCase):
         result = discover(outputs, [merged], clock)
         self.assertEqual(result.connections, [])
         self.assertEqual(result.ambiguous, [(0, [0]), (1, [0])])
+
+    def test_next_discovery_does_not_reuse_numbers_waiting_for_reuse(self):
+        # 5.4 手順 1「探索中または再利用待ちの番号は、別の探索にも使いません」、箇条 9 の 32
+        clock = ManualClock()
+        first_output, second_output = SilentOutput(), SilentOutput()
+        discover([first_output], [DuplicatingInput()], clock)
+        first = set(tids_of(first_output.sent))
+        self.assertEqual(len(first), 3)
+        # 前の探索が終わった直後（最後の HELLO の期限から 1 秒たっていない）に、次を始める
+        discover([second_output], [DuplicatingInput()], clock)
+        second = set(tids_of(second_output.sent))
+        self.assertEqual(len(second), 3)
+        self.assertFalse(first & second)
+
+    def test_late_answer_to_an_earlier_discovery_is_not_taken(self):
+        # 5.4 手順 1。前の探索の HELLO への遅れた応答を、次の探索の応答と取りちがえない
+        clock = ManualClock()
+        old_output = SilentOutput()
+        discover([old_output], [DuplicatingInput()], clock)
+        old_tid = tids_of(old_output.sent)[0]
+
+        late_input = DuplicatingInput()
+
+        class Trigger(SilentOutput):
+            """HELLO を送ったすぐ後に、前の探索への遅れた応答が入力ポートに届く。"""
+
+            def send(self, data):
+                SilentOutput.send(self, data)
+                late_input.callback(m.build_hello_response(old_tid, 2, 1))
+
+        new_output = Trigger()
+        result = discover([new_output], [late_input], clock)
+        self.assertNotIn(old_tid, tids_of(new_output.sent))
+        self.assertEqual(result.connections, [])
+        self.assertEqual(result.unresponsive, [0])
+
+    def test_numbers_can_be_reused_one_second_after_the_discovery(self):
+        # 箇条 9 の 32。再利用待ちは 1 秒で終わる（番号を使い切らない）
+        clock = ManualClock()
+        allocator = TransactionIdAllocator(first=5)
+        output = SilentOutput()
+        discover([output], [DuplicatingInput()], clock, tid_allocator=allocator)
+        self.assertEqual(tids_of(output.sent), [5, 6, 7])
+        allocator._next = 5
+        again = SilentOutput()
+        discover([again], [DuplicatingInput()], clock, attempts=1,
+                 tid_allocator=allocator)
+        self.assertEqual(tids_of(again.sent), [8])      # まだ再利用待ち
+        clock.advance(1.0)
+        allocator._next = 5
+        later = SilentOutput()
+        discover([later], [DuplicatingInput()], clock, attempts=1,
+                 tid_allocator=allocator)
+        self.assertEqual(tids_of(later.sent), [5])
+
+    def test_failed_send_does_not_leave_numbers_in_use(self):
+        # 送信が例外で止まっても、使った番号は再利用待ちになり、入力ポートの受け口を外す
+        clock = ManualClock()
+        allocator = TransactionIdAllocator()
+
+        class Broken(SilentOutput):
+            def send(self, data):
+                raise OSError('送れない')
+
+        listener = DuplicatingInput()
+        with self.assertRaises(OSError):
+            discover([Broken()], [listener], clock, tid_allocator=allocator)
+        self.assertIsNone(listener.callback)
+        self.assertEqual(allocator._busy, set())
+        self.assertEqual(set(allocator._quarantine), {1})
 
     def test_old_device_is_found_but_not_used(self):
         clock, devices, outputs, inputs = self.build(1, version_minor=1)

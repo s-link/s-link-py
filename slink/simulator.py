@@ -10,6 +10,8 @@
     clock.add_listener(connection.tick)
 """
 
+import math
+
 from . import functions as ftable
 from . import messages as m
 from .codec import decode_int
@@ -24,6 +26,7 @@ from .transport import MidiInput, MidiOutput
 _U28_MODULO = 1 << 28
 _U42_MODULO = 1 << 42
 _RGB = 0x100B
+_TIME_EPSILON = 1e-9             # 秒。時刻の比較で見のがす、浮動小数点の誤差
 
 RELEASED, INPUT, OUTPUT = 'released', 'input', 'output'
 
@@ -199,12 +202,18 @@ class SimulatedDevice:
         self._drop_events = count
 
     def set_channels(self, channels):
-        """チャンネル一覧を変える（拡張モジュールの着脱）。更新番号を 1 進める。"""
+        """チャンネル一覧を変える（拡張モジュールの着脱）。更新番号を 1 進める。
+
+        消えたチャンネルで処理中のリクエストには ERROR(CANCELLED) を返し、その
+        通知登録を破棄する（7.1）。port ごと消えたときは、その port を解放状態に戻す。
+        同じ port にほかのチャンネルが残るときは、port の状態と出力は変えない。
+        """
         new_channels = list(channels)
         new_ports = {c.port for c in new_channels}
         new_keys = {(c.function_id, c.port) for c in new_channels}
+        self._cancel_operations(
+            where=lambda op: (op.channel.function_id, op.channel.port) not in new_keys)
         for port in {c.port for c in self.channels} - new_ports:
-            self._cancel_operations(port)
             self._states.pop(port, None)
             self._outputs.pop(port, None)
         for key in list(self._subscriptions):
@@ -234,6 +243,9 @@ class SimulatedDevice:
 
     def _handle(self, received):
         command, payload = received.command, received.payload
+        # 箇条 8: 前のリクエストから 2 秒を過ぎていれば、tick() が呼ばれていなくても、
+        # このメッセージを扱う前に途絶の処理をする
+        self._check_link(self.clock.now())
         if not received.ok:
             # 5.14.1。リクエストで、transaction_id を読み取れたときだけ BAD_REQUEST を返す。
             # 通信途絶の監視時間は更新しない
@@ -298,11 +310,17 @@ class SimulatedDevice:
     def _has_port(self, port):
         return any(c.port == port for c in self.channels)
 
-    def _cancel_operations(self, port=None, kinds=('read', 'subscribe', 'write')):
-        """処理中のリクエストを取り消し、元の transaction_id で ERROR(CANCELLED) を返す。"""
+    def _cancel_operations(self, port=None, kinds=('read', 'subscribe', 'write'),
+                           where=None):
+        """処理中のリクエストを取り消し、元の transaction_id で ERROR(CANCELLED) を返す。
+
+        port を渡すと、その割り当て先のものだけ。where（_Operation を受けて真偽を返す
+        関数）を渡すと、それが真のものだけ。
+        """
         keep = []
         for op in self._operations:
-            if (port is None or op.channel.port == port) and op.kind in kinds:
+            if ((port is None or op.channel.port == port) and op.kind in kinds
+                    and (where is None or where(op))):
                 self._error(op.transaction_id, op.command, op.channel.function_id,
                             op.channel.port, ErrorCode.CANCELLED)
             else:
@@ -322,7 +340,9 @@ class SimulatedDevice:
 
     def _send_pending(self, op):
         now = self.clock.now()
-        remaining_ms = int(round((op.done_at - now) * 1000))
+        # 5.15: PENDING を送ってから wait ms 以内に次の応答を送る。残りの処理時間が
+        # ms の整数でなければ切り上げる（浮動小数点の誤差で 1 ms 増えないようにする）
+        remaining_ms = max(0, math.ceil((op.done_at - now - _TIME_EPSILON) * 1000))
         wait_ms = min(remaining_ms, self.pending_wait_ms or 16383, 16383)
         if wait_ms < remaining_ms:
             op.next_pending_at = now + wait_ms / 1000.0
@@ -534,16 +554,7 @@ class SimulatedDevice:
 
     def tick(self):
         now = self.clock.now()
-        # 箇条 8: 形式の整ったリクエストを 2 秒受信しなければ、出力を解放し、
-        # 通知登録を解除し、処理中のリクエストを取り消す
-        if self._last_request is not None \
-                and now - self._last_request > DEVICE_LINK_TIMEOUT:
-            self._last_request = None
-            for port in [p for p, s in self._states.items() if s == OUTPUT]:
-                del self._states[port]
-                self._outputs.pop(port, None)
-            self._subscriptions.clear()
-            self._cancel_operations()
+        self._check_link(now)
 
         for op in list(self._operations):
             if op not in self._operations:
@@ -551,8 +562,24 @@ class SimulatedDevice:
             if now >= op.done_at:
                 self._operations.remove(op)
                 self._complete(op)
-            elif op.next_pending_at is not None and now >= op.next_pending_at:
+            elif op.next_pending_at is not None \
+                    and now >= op.next_pending_at - _TIME_EPSILON:
+                # 前の PENDING の wait が切れる時刻。足し算の誤差で 1 回分おくれないように、
+                # わずかに手前から送る
                 self._send_pending(op)
+
+    def _check_link(self, now):
+        """箇条 8: 形式の整ったリクエストを最後に受信してから 2 秒が過ぎていたら、
+        出力を解放し、通知登録を解除し、処理中のリクエストを取り消す。"""
+        if self._last_request is None \
+                or now - self._last_request <= DEVICE_LINK_TIMEOUT:
+            return
+        self._last_request = None
+        for port in [p for p, s in self._states.items() if s == OUTPUT]:
+            del self._states[port]
+            self._outputs.pop(port, None)
+        self._subscriptions.clear()
+        self._cancel_operations()
 
     def _complete(self, op):
         channel = op.channel

@@ -1,4 +1,4 @@
-"""機能表（S-LiNK 2.0 機能表 版 0.5、function_table_revision 1）と、値の型・単位の変換。
+"""機能表（S-LiNK 2.0 機能表 版 0.6、function_table_revision 1）と、値の型・単位の変換。
 
 - FunctionDef    機能 1 件の定義。値のバイト列 ⇔ 整数 ⇔ 物理量の変換を持つ
 - FUNCTIONS      function_id → FunctionDef
@@ -13,7 +13,7 @@ from .codec import CodecError
 from .constants import (FLAG_NON_NEGATIVE, FLAG_ZERO_OR_MAX, MAX_VALUE_BYTES,
                         UNOFFICIAL_FUNCTION_FIRST, UNOFFICIAL_FUNCTION_LAST)
 
-FUNCTION_TABLE_VERSION = '0.5'
+FUNCTION_TABLE_VERSION = '0.6'
 
 Field = namedtuple('Field', 'name type scaled')
 Field.__doc__ = """payload の欄 1 つ。scaled が True の欄に exponent を適用する。"""
