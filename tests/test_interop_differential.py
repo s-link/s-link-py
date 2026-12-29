@@ -262,7 +262,7 @@ SCENARIOS = {
 }
 
 # 応答が食いちがう手順と、その理由。値は (ラベルの並び, 理由)。
-_PENDING_WAIT = ('PENDING の wait の値。py は処理にかかる時間そのまま（300 ms）、'
+_PENDING_WAIT = ('PENDING の wait の値。py は残りの処理時間（ms に切り上げ。ここでは 300 ms）、'
                  'js は 20 ms の余裕を足す（320 ms）。規格は wait を「見込み」としていて、'
                  'どちらも規格に合う。食いちがいではなく、実装の自由。')
 KNOWN_DIFFERENCES = {

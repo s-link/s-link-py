@@ -411,6 +411,58 @@ class Watchdog(SimulatorTestCase):
             self.assertEqual(bench.device.port_state(3), 'output')
         self.assertEqual(bench.device.output_value(3), (MOTOR, {'value': 5000}))
 
+    def test_silence_is_noticed_when_the_next_request_arrives(self):
+        # 箇条 8、箇条 9 の 29。空白の間に tick() が呼ばれなくても、次のリクエストを
+        # 受けたときに、2 秒を過ぎていれば先に途絶の処理をする
+        clock = ManualClock()
+        device = SimulatedDevice(clock, default_channels())      # tick() は呼ばない
+        bench = Bench.__new__(Bench)
+        bench.clock, bench.device, bench.tid = clock, device, 100
+        bench.ask(Command.CAPABILITY, b'\x00')
+        bench.write(MOTOR, 3, 5000)
+        bench.read(TEMP, 0)
+        bench.subscribe(BUTTON, 1, 77)
+        clock.advance(2.5)
+        self.assertEqual(bench.ask(Command.KEEPALIVE).command, Command.KEEPALIVE)
+        self.assertEqual(device.port_state(3), 'released')
+        self.assertIsNone(device.output_value(3))
+        self.assertEqual(device.subscription_ids(), {})
+        self.assertEqual(device.port_state(0), 'input')
+        # 監視は、いま受けたリクエストから数えなおす
+        bench.write(MOTOR, 3, 5000)
+        clock.advance(1.5)
+        bench.ask(Command.KEEPALIVE)
+        self.assertEqual(device.port_state(3), 'output')
+
+    def test_silence_noticed_on_a_request_cancels_requests_in_progress(self):
+        # 箇条 8。処理中の READ は、次のリクエストの応答より先に CANCELLED にする
+        clock = ManualClock()
+        device = SimulatedDevice(
+            clock, [SimChannel('TEMP', 0, exponent=-2, value=2350, delay=5.0)])
+        bench = Bench.__new__(Bench)
+        bench.clock, bench.device, bench.tid = clock, device, 100
+        bench.ask(Command.CAPABILITY, b'\x00')
+        pending = bench.read(TEMP, 0)
+        self.assertEqual(pending.command, Command.PENDING)
+        clock.advance(2.5)
+        bench.tid += 1
+        answers = bench.send(m.build_request(Command.KEEPALIVE, bench.tid))
+        self.assertEqual([a.command for a in answers], [Command.ERROR, Command.KEEPALIVE])
+        self.assertError(answers[0], ErrorCode.CANCELLED, TEMP, 0)
+        self.assertEqual(answers[0].transaction_id, pending.transaction_id)
+
+    def test_two_seconds_exactly_is_not_yet_silence(self):
+        # 箇条 8「2 秒が過ぎたら」。ちょうど 2 秒で届いたリクエストでは、途絶にしない
+        clock = ManualClock()
+        device = SimulatedDevice(clock, default_channels())
+        bench = Bench.__new__(Bench)
+        bench.clock, bench.device, bench.tid = clock, device, 100
+        bench.ask(Command.CAPABILITY, b'\x00')
+        bench.write(MOTOR, 3, 5000)
+        clock.advance(2.0)
+        bench.ask(Command.KEEPALIVE)
+        self.assertEqual(device.port_state(3), 'output')
+
 
 class SlowRequests(SimulatorTestCase):
     """5.15、7.1"""
@@ -499,6 +551,81 @@ class SlowRequests(SimulatorTestCase):
         self.assertEqual(len(answers), 1)
         self.assertError(answers[0], ErrorCode.CANCELLED, TEMP, 0)
         self.assertEqual(answers[0].transaction_id, pending.transaction_id)
+        self.assertEqual(bench.after(1.0), [])
+
+    def assert_answers_within_wait(self, bench, total):
+        """PENDING のあと、その wait ms 以内に次の応答が出ていることを確かめる。"""
+        log = []                      # (時刻, Message)
+        original = bench.device._send
+
+        def send(data):
+            log.append((bench.clock.now(), m.parse_response(data)))
+            original(data)
+
+        bench.device._send = send
+        bench.tid += 1
+        bench.device.receive(m.build_read(bench.tid, TEMP, 0))
+        bench.clock.advance(total)
+        self.assertEqual(log[0][1].command, Command.PENDING)
+        self.assertEqual(log[-1][1].command, Command.READ)
+        for (sent_at, message), (next_at, _) in zip(log, log[1:]):
+            self.assertEqual(message.command, Command.PENDING)
+            self.assertLessEqual(round((next_at - sent_at) * 1000000),
+                                 message.wait * 1000, (sent_at, next_at, message))
+        return [message for _, message in log]
+
+    def test_next_answer_comes_within_wait_when_time_is_not_whole_ms(self):
+        # 5.15「PENDING を送信してから wait ms 以内に次の応答を送ります」、箇条 9 の 31
+        bench = Bench([SimChannel('TEMP', 0, exponent=-2, value=2350, delay=0.3004)])
+        answers = self.assert_answers_within_wait(bench, 0.5)
+        self.assertEqual([a.wait for a in answers[:-1]], [301])
+
+    def test_repeated_pending_keeps_within_wait_when_time_is_not_whole_ms(self):
+        # 5.15、箇条 9 の 31。PENDING をくり返すときも、最後の端数を切り捨てない
+        bench = Bench([SimChannel('TEMP', 0, exponent=-2, value=2350, delay=0.3004)],
+                      pending_wait_ms=100)
+        answers = self.assert_answers_within_wait(bench, 0.5)
+        self.assertEqual([a.wait for a in answers[:-1]], [100, 100, 100, 1])
+
+    def test_removing_a_channel_cancels_its_request_even_if_the_port_remains(self):
+        # 7.1「取り外したモジュールの…処理中の要求には ERROR(CANCELLED) を返します」。
+        # 同じ port にほかのチャンネルが残っていても、消えたチャンネルの要求は取り消す
+        bench = self.slow_bench()
+        pending = bench.read(TEMP, 0)
+        self.assertEqual(pending.command, Command.PENDING)
+        before = len(bench.device.sent)
+        bench.device.set_channels(
+            [c for c in bench.device.channels if c.function_id != TEMP])
+        answers = [m.parse_response(d) for d in bench.device.sent[before:]]
+        self.assertEqual(len(answers), 1)
+        self.assertError(answers[0], ErrorCode.CANCELLED, TEMP, 0)
+        self.assertEqual(answers[0].transaction_id, pending.transaction_id)
+        self.assertEqual(answers[0].request_command, Command.READ)
+        self.assertEqual(bench.after(1.0), [])           # 後から値を返さない
+
+    def test_removing_a_channel_keeps_requests_of_the_remaining_channels(self):
+        # 7.1「ほかの割り当て先の操作は継続します」。残るチャンネルの要求は、
+        # 同じ port でも取り消さない
+        bench = self.slow_bench()
+        pending = bench.read(TEMP, 0)
+        bench.device.set_channels(
+            [c for c in bench.device.channels if c.function_id != SERVO])
+        answers = bench.after(0.5)
+        self.assertEqual([(a.command, a.transaction_id) for a in answers],
+                         [(Command.READ, pending.transaction_id)])
+
+    def test_removing_a_whole_port_cancels_and_releases(self):
+        # 7.1。port ごと外したときは、出力を解放し、処理中の要求を取り消す
+        bench = self.slow_bench()
+        first = bench.write(SERVO, 1, 100)
+        self.assertEqual(first.command, Command.PENDING)
+        before = len(bench.device.sent)
+        bench.device.set_channels([c for c in bench.device.channels if c.port != 1])
+        answers = [m.parse_response(d) for d in bench.device.sent[before:]]
+        self.assertEqual(len(answers), 1)
+        self.assertError(answers[0], ErrorCode.CANCELLED, SERVO, 1)
+        self.assertEqual(bench.device.port_state(1), 'released')
+        self.assertIsNone(bench.device.output_value(1))
         self.assertEqual(bench.after(1.0), [])
 
 
