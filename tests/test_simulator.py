@@ -628,6 +628,95 @@ class SlowRequests(SimulatorTestCase):
         self.assertIsNone(bench.device.output_value(1))
         self.assertEqual(bench.after(1.0), [])
 
+    # 5.17「同じチャンネルへの登録と解除は、受信順に処理します」
+
+    def unsubscribe_request(self, bench, function_id, port, subscription_id):
+        bench.tid += 1
+        return m.build_request(
+            Command.INPUT_UNSUBSCRIBE, bench.tid, encode_int('U14', function_id)
+            + bytes([port]) + encode_int('U42', subscription_id))
+
+    def test_unsubscribe_waits_for_a_subscribe_in_progress(self):
+        bench = self.slow_bench()
+        pending = bench.subscribe(BUTTON, 2, 10)
+        self.assertEqual(pending.command, Command.PENDING)
+        bench.clock.advance(0.1)
+        # 登録の処理中に届いた解除は、登録が終わるまで待つ。100 ms を超えるので PENDING
+        waiting = bench.unsubscribe(BUTTON, 2, 10)
+        self.assertEqual(waiting.command, Command.PENDING)
+        self.assertEqual((waiting.request_command, waiting.function_id, waiting.port,
+                          waiting.wait), (Command.INPUT_UNSUBSCRIBE, BUTTON, 2, 300))
+        self.assertEqual(bench.after(0.299), [])
+        answers = bench.after(0.001)
+        # 受信順: 登録の正常レスポンス、解除の正常レスポンス
+        self.assertEqual([(a.command, a.transaction_id) for a in answers],
+                         [(Command.INPUT_SUBSCRIBE, pending.transaction_id),
+                          (Command.INPUT_UNSUBSCRIBE, waiting.transaction_id)])
+        self.assertEqual(answers[1].subscription_id, 10)
+        # 解除の応答の後に、登録は残らず、通知も出ない
+        self.assertEqual(bench.device.subscription_ids(), {})
+        bench.device.set_value(BUTTON, 2, 1)
+        self.assertEqual(bench.after(1.0), [])
+        self.assertEqual(bench.device.port_state(2), 'input')
+
+    def test_unsubscribe_close_to_the_end_of_a_subscribe_needs_no_pending(self):
+        bench = self.slow_bench()
+        pending = bench.subscribe(BUTTON, 2, 10)
+        bench.clock.advance(0.35)
+        # 残りは 50 ms。100 ms 以内に最終の応答を返せるので、PENDING は要らない
+        self.assertEqual(bench.send(self.unsubscribe_request(bench, BUTTON, 2, 10)), [])
+        answers = bench.after(0.05)
+        self.assertEqual([(a.command, a.transaction_id) for a in answers],
+                         [(Command.INPUT_SUBSCRIBE, pending.transaction_id),
+                          (Command.INPUT_UNSUBSCRIBE, bench.tid)])
+        self.assertEqual(bench.device.subscription_ids(), {})
+
+    def test_waiting_unsubscribe_with_another_id_keeps_the_registration(self):
+        bench = self.slow_bench()
+        bench.subscribe(BUTTON, 2, 10)
+        self.assertEqual(bench.unsubscribe(BUTTON, 2, 99).command, Command.PENDING)
+        answers = bench.after(0.4)
+        self.assertEqual([a.command for a in answers],
+                         [Command.INPUT_SUBSCRIBE, Command.INPUT_UNSUBSCRIBE])
+        self.assertEqual(answers[1].subscription_id, 99)
+        self.assertEqual(bench.device.subscription_ids(), {(BUTTON, 2): 10})
+
+    def test_subscribe_after_a_waiting_unsubscribe_is_handled_last(self):
+        bench = self.slow_bench()
+        first = bench.subscribe(BUTTON, 2, 10)
+        bench.clock.advance(0.05)
+        waiting = bench.unsubscribe(BUTTON, 2, 10)
+        bench.clock.advance(0.05)
+        second = bench.subscribe(BUTTON, 2, 11)
+        answers = bench.after(0.4)
+        self.assertEqual([(a.command, a.transaction_id) for a in answers],
+                         [(Command.INPUT_SUBSCRIBE, first.transaction_id),
+                          (Command.INPUT_UNSUBSCRIBE, waiting.transaction_id),
+                          (Command.INPUT_SUBSCRIBE, second.transaction_id)])
+        self.assertEqual(bench.device.subscription_ids(), {(BUTTON, 2): 11})
+
+    def test_unsubscribe_of_another_channel_does_not_wait(self):
+        bench = self.slow_bench()
+        bench.subscribe(BUTTON, 2, 10)
+        self.assertEqual(bench.unsubscribe(BUTTON, 3, 10).command,
+                         Command.INPUT_UNSUBSCRIBE)
+
+    def test_waiting_unsubscribe_succeeds_when_the_subscribe_is_cancelled(self):
+        bench = self.slow_bench()
+        pending = bench.subscribe(BUTTON, 2, 10)
+        waiting = bench.unsubscribe(BUTTON, 2, 10)
+        self.assertEqual(waiting.command, Command.PENDING)
+        bench.tid += 1
+        answers = bench.send(m.build_request(Command.PORT_RELEASE, bench.tid, bytes([2])))
+        # 取り消すのは登録だけ（7.1 の表）。解除は「一致する登録がない」成功で終わる
+        self.assertEqual([a.command for a in answers], [Command.ERROR, Command.ACK])
+        self.assertError(answers[0], ErrorCode.CANCELLED, BUTTON, 2)
+        self.assertEqual(answers[0].transaction_id, pending.transaction_id)
+        answers = bench.after(0.4)
+        self.assertEqual([(a.command, a.transaction_id) for a in answers],
+                         [(Command.INPUT_UNSUBSCRIBE, waiting.transaction_id)])
+        self.assertEqual(bench.device.subscription_ids(), {})
+
 
 class Notifications(SimulatorTestCase):
     """5.17"""

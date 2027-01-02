@@ -96,7 +96,12 @@ class SimChannel:
 
 
 class _Operation:
-    """PENDING を返して処理中のリクエスト。"""
+    """受け付けて、まだ最終の応答を返していないリクエスト。
+
+    kind は 'read' / 'subscribe' / 'write' と、処理中の登録が終わるのを待っている
+    'unsubscribe'。'unsubscribe' は、WRITE・PORT_RELEASE・通信途絶でも取り消さない
+    （登録が取り消されたら、「一致する登録がない」成功として終わる）。
+    """
 
     def __init__(self, kind, command, transaction_id, channel, done_at, extra=None):
         self.kind = kind
@@ -484,6 +489,25 @@ class SimulatedDevice:
 
     def _input_unsubscribe(self, tid, payload, function_id, port):
         subscription_id = decode_int('U42', payload, 5)
+        # 5.17: 同じチャンネルへの登録と解除は、受信順に処理する。先に受け付けた登録
+        # （と、それを待っている解除）が処理中なら、それが終わってから解除する。
+        # 解除は 7.1 の「取り消す処理」に入っていないので、登録を取り消さない
+        earlier = [op for op in self._operations
+                   if op.kind in ('subscribe', 'unsubscribe')
+                   and (op.channel.function_id, op.channel.port) == (function_id, port)]
+        if earlier:
+            now = self.clock.now()
+            op = _Operation('unsubscribe', Command.INPUT_UNSUBSCRIBE, tid,
+                            earlier[-1].channel, max(o.done_at for o in earlier),
+                            subscription_id)
+            self._operations.append(op)
+            # 100 ms 以内に最終の応答を返せないときだけ、PENDING を返す（5.15）
+            if op.done_at - now > DEVICE_RESPONSE_LIMIT + _TIME_EPSILON:
+                self._send_pending(op)
+            return None
+        self._finish_unsubscribe(tid, function_id, port, subscription_id)
+
+    def _finish_unsubscribe(self, tid, function_id, port, subscription_id):
         entry = self._subscriptions.get((function_id, port))
         if entry is not None and entry[0] == subscription_id:
             del self._subscriptions[(function_id, port)]
@@ -588,6 +612,9 @@ class SimulatedDevice:
             code = self._finish_read(op.transaction_id, channel)
         elif op.kind == 'subscribe':
             code = self._finish_subscribe(op.transaction_id, channel, op.extra)
+        elif op.kind == 'unsubscribe':
+            self._finish_unsubscribe(op.transaction_id, channel.function_id,
+                                     channel.port, op.extra)
         else:
             self._send(m.build_ack(op.transaction_id, Command.WRITE,
                                    channel.function_id, channel.port))

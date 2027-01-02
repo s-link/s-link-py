@@ -1060,6 +1060,95 @@ class Discovery(unittest.TestCase):
         with self.assertRaises(UnsupportedVersionError):
             connection.request_capability(0)
 
+    # 5.4.1「機器の追加時は、新しい接続で探索と初期化を行う。ほかの接続は継続する」
+
+    def build_with_one_connected(self):
+        """2 台のうち 1 台めだけを先に接続し、出力と通知登録を維持させる。
+
+        実時間の時計と同じように、時計が進んでも既存の接続の tick() は呼ばれない
+        （clock.add_listener に入れない）。呼ぶのは discover() の役目。
+        """
+        clock, devices, outputs, inputs = self.build(2)
+        first = discover(outputs[:1], inputs[:1], clock,
+                         first_subscription_id=1).connections[0]
+        first.refresh_channels()
+        first.write('MOTOR', 3, 50)
+        events = []
+        first.subscribe('BUTTON', 1, events.append)
+        return clock, devices, outputs, inputs, first, events
+
+    def test_existing_connections_continue_during_a_discovery(self):
+        clock, devices, outputs, inputs, first, events = self.build_with_one_connected()
+        dead_output, quiet_input = SilentOutput(), DuplicatingInput()
+        sends = []
+        original = outputs[0].send
+
+        def send(data):
+            sends.append(clock.now())
+            original(data)
+
+        outputs[0].send = send
+
+        def hello_count():
+            return [m.parse_request(d).command
+                    for d in outputs[0].sent].count(Command.HELLO)
+
+        hellos_before = hello_count()
+        started = clock.now()
+        # 既存の接続のポートも含めて、すべてのポートを渡す。応答のない出力があるので 3 秒かかる
+        result = discover([dead_output, outputs[0], outputs[1]],
+                          [quiet_input, inputs[1], inputs[0]], clock,
+                          existing=[first], first_subscription_id=1)
+        self.assertAlmostEqual(clock.now() - started, 3.0, places=2)
+
+        # 結果は新しい接続だけ。番号は、渡した元のリストでの番号
+        self.assertEqual([(c.output_index, c.input_index) for c in result.connections],
+                         [(2, 1)])
+        self.assertEqual(result.unresponsive, [0])
+        self.assertEqual(result.ambiguous, [])
+        # 既存の接続の出力ポートには HELLO を送らない（2 つめの接続を作らない）
+        self.assertEqual(hello_count(), hellos_before)
+        # 探索の間も、既存の接続に 1 秒以内の間隔で送り続けている（箇条 9 の 30）
+        self.assertGreaterEqual(len(sends), 3)
+        gaps = [b - a for a, b in zip([started] + sends, sends + [clock.now()])]
+        self.assertLess(max(gaps), 1.0)
+        self.assertEqual(devices[0].port_state(3), 'output')
+        self.assertEqual(devices[0].subscription_ids(), {(BUTTON, 1): 1})
+        self.assertEqual(first.output_ports, frozenset([3]))
+        # 既存の接続の入力ポートの受け口は、そのまま（応答も通知も届く）
+        before = len(events)
+        devices[0].set_value('BUTTON', 1, 1)
+        self.assertEqual(len(events), before + 1)
+        self.assertEqual(first.read('TEMP', 0).value, 23.5)
+        # 新しい接続も使える
+        second = result.connections[0]
+        second.refresh_channels()
+        self.assertEqual(second.get_device_id(), 'DEV1')
+
+    def test_ports_of_existing_connections_are_left_out_even_when_all_are_in_use(self):
+        clock, devices, outputs, inputs, first, events = self.build_with_one_connected()
+        started = clock.now()
+        result = discover(outputs[:1], inputs[:1], clock, existing=[first])
+        self.assertEqual(result, ([], [], []))
+        self.assertEqual(clock.now(), started)       # 送る先がなければ待たない
+        before = len(events)
+        devices[0].set_value('BUTTON', 1, 1)
+        self.assertEqual(len(events), before + 1)
+
+    def test_discovery_without_existing_waits_as_before(self):
+        # existing を渡さない呼び方の動作は、前と同じ（待ちは hello_timeout を 1 回ずつ）
+        clock = ManualClock()
+        sleeps = []
+        original = clock.sleep
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            original(seconds)
+
+        clock.sleep = sleep
+        discover([SilentOutput()], [DuplicatingInput()], clock)
+        self.assertEqual(sleeps, [1.0, 1.0, 1.0])
+
     def test_two_connections_are_managed_independently(self):
         clock, devices, outputs, inputs = self.build(2)
         result = discover(outputs, inputs, clock, first_subscription_id=1)
